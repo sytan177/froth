@@ -1,6 +1,6 @@
 base_config: aerate_base.yaml
 
-checkpoint: froth_aerate_3d_v.1.0.pth
+checkpoint: froth_aerate_3d_gat_then_gcn.pth
   
 input_features:
   - temperature
@@ -31,7 +31,7 @@ metadata:
   version: "1.0"
   training_date: "2025-02-13"
   dataset: "snap_150"
-  description: "GNN model with GraphConv + GATv2, tem-aware"
+  description: "GNN model with GATv2 + GraphConv, tem-aware"
   recommended: true
   tags: [3d, density, temperature]
   

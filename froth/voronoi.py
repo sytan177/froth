@@ -21,7 +21,7 @@ class BuildVoronoi:
         self.replace = replace
         self.n_jobs = self._configure_parallel(n_jobs, self.snap.num_particles)
         
-        self.num_of_chunks = max(1, 2 ** int(np.round(np.log2(self.snap.num_particles / 5_000_000))))
+        self.num_of_chunks = max(1, 2 ** int(np.round(np.log2(self.snap.num_particles / 2_000_000))))
         self.phi_mod = (self.phi + np.pi) % (2 * np.pi)
         self.phi_ranges = np.linspace(0, 2*np.pi, self.num_of_chunks + 1) 
         self.file_phi_ranges = np.linspace(-np.pi, np.pi, self.num_of_chunks + 1) 
@@ -30,7 +30,7 @@ class BuildVoronoi:
         import psutil
         available_ram_gb = psutil.virtual_memory().available / 1e9
         
-        # Estimate: ~60 GB RAM per 1.8e8 particles per job (adjust from your tests)
+        # Estimate: ~60 GB RAM per 1.8e8 particles per job
         estimated_ram_per_job = (num_particles / 1.8e8) * 60
         safe_jobs = int(available_ram_gb / estimated_ram_per_job)
         safe_jobs = max(1, min(safe_jobs, psutil.cpu_count()))

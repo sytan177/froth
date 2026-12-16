@@ -16,10 +16,6 @@ models:
     
   aerate_2d:
     config: aerate_2d.yaml
-    description: "2d model, projected ρ and T aware"
+    description: "2d model, surface density"
     training_date: "2026-2-22"
     
-  aerate_2d_den:
-    config: aerate_2d_den.yaml
-    description: "2d model, col. den. aware"
-    training_date: "2026-2-22"

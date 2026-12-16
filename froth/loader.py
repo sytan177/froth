@@ -1,6 +1,7 @@
 import h5py, time, os, sys
 import numpy as np
 from typing import Optional, Union, List, Tuple
+from joblib import Parallel, delayed
 from .utils import load_masked_snapshot, build_adj, setup_logging
 
 from .file_manager import PathsConfig, FileManager
@@ -14,7 +15,7 @@ class SnapData:
                  data: Optional[dict] = None,
                  load_options: Optional[dict] = None,
                  neighbor_pairs: Union[np.ndarray, List[Tuple[int, int]], None] = None,
-                 voronoi_distance_threshold: float = 0.03,
+                 voronoi_distance_threshold: Optional[float] = None,
                  voronoi_overlap_padding: float = 0.005, 
                  voronoi_n_jobs: int = 8,
                  rebuild_voronoi: bool = False,
@@ -51,8 +52,11 @@ class SnapData:
             - R_min (float): Minimum radial distance
             - R_max (float): Maximum radial distance
             - pad (float): Boundary padding
-        voronoi_distance_threshold : float, default=0.03
-            Distance cutoff for Voronoi ridge connections
+        voronoi_distance_threshold : float, optional
+            Distance cutoff for Voronoi ridge connections: edges longer than
+            this are dropped as non-physical. Default None means no cut
+            (np.inf), matching how the models were trained; a note is logged
+            so the choice is explicit.
         voronoi_overlap_padding : float, default=0.005
             Padding size for chunk overlap regions in Voronoi construction
         voronoi_n_jobs : int, default=8
@@ -70,6 +74,13 @@ class SnapData:
         setup_logging(self.verbose)
         self.snap_num = snap_num
         self.rebuild_voronoi = rebuild_voronoi
+        if voronoi_distance_threshold is None:
+            logger.warning(" ◦  ○ ◎ ⚠ voronoi_distance_threshold not set ⚠ ◎ ○  ◦ \n"
+                           "   ·   keeping all Voronoi edges (np.inf), same as the models were trained\n"
+                           "   ·   irregular (non-convex) geometry, e.g. a ring's inner hole or cut-out regions,\n"
+                           "   ·   makes Delaunay add long non-physical edges across the gaps --\n"
+                           "   ·   set e.g. voronoi_distance_threshold = 0.03 (kpc) to drop them")
+            voronoi_distance_threshold = np.inf
         self.distance_threshold = voronoi_distance_threshold
         self.n_jobs = voronoi_n_jobs
         self.padding = voronoi_overlap_padding
@@ -111,6 +122,10 @@ class SnapData:
         else:
             if not self._file_config._validate_vor_files(self._vor_files) or self.rebuild_voronoi :
                 logger.info("Voronoi files missing or rebuild requested.")
+                if self._vor_files:
+                    logger.info("-----> cleaning caches... ")
+                    for f in self._vor_files:
+                        os.remove(f)
                 logger.info("░░░░░░░░░░░░░░ computing Voronoi... ░░░░░░░░░░░░░░")
                 self.compute_voronoi()
                 self._vor_files = self._file_config.vor_file(self.snap_num)
@@ -212,33 +227,52 @@ class SnapData:
     def vor(self): 
         if self._vor is None:
             t0 = time.time()
-            mask_overlap = self.get_clip_overlaps()
             vor_files = self.vor_files
             id_to_index = self.map_ids_to_indices()
             logger.info(f'-----> loading {len(vor_files)} Voronoi chunks ...')
-            core_edges = []
-            overlap_edges = []
-            for vor_file_i in vor_files:
-                vor_data = np.load(vor_file_i)
-                gas_ids_sec = vor_data['gas_ids']
-                pairs = vor_data['vor_ridge_points']
-                pairs[:, 0] = id_to_index[gas_ids_sec[pairs[:, 0]]]
-                pairs[:, 1] = id_to_index[gas_ids_sec[pairs[:, 1]]]
-                delta = self.pos[pairs[:, 0]] - self.pos[pairs[:, 1]]
-                sq_distances = np.sum(delta**2, axis=1)
-                mask = sq_distances < self.distance_threshold**2
-                
-                mask_overlap_local = mask_overlap[pairs[mask, 0]] | mask_overlap[pairs[mask, 1]]
-                overlap_edges.append(pairs[mask][mask_overlap_local])
-                core_edges.append(pairs[mask][~mask_overlap_local])
-            del id_to_index
-            core_edges = np.concatenate(core_edges, axis=0)
-            overlap_edges = np.concatenate(overlap_edges, axis=0)
-            overlap_unique = np.unique(np.sort(overlap_edges, axis=1), axis=0)
-            del overlap_edges
-            self._vor = np.vstack([core_edges, overlap_unique]).astype(np.int32)
-            del core_edges
-            del overlap_unique
+
+            # Each cell is owned by exactly one sector (gas_ids_use; the rest of a
+            # chunk is padding borrowed from its neighbours). Only gas_ids_use is
+            # decompressed here, so this pass is cheap.
+            owner = np.full(self.num_particles, -1, dtype=np.int16)
+            for i, vor_file_i in enumerate(vor_files):
+                with np.load(vor_file_i) as vor_data:
+                    owner[id_to_index[vor_data['gas_ids_use']]] = i
+
+            def load_chunk(i, vor_file_i):
+                with np.load(vor_file_i) as vor_data:
+                    gas_ids_sec = vor_data['gas_ids']
+                    pairs = vor_data['vor_ridge_points']
+                gidx = id_to_index[gas_ids_sec]
+                pairs = gidx[pairs]                                  # local -> snapshot indices
+                if np.isfinite(self.distance_threshold):
+                    delta = self.pos[pairs[:, 0]] - self.pos[pairs[:, 1]]
+                    pairs = pairs[np.sum(delta**2, axis=1) < self.distance_threshold**2]
+                # Keep an edge only if this chunk owns at least one of its cells:
+                # edges between two padding cells come from near the chunk's outer
+                # (convex hull) edge, where its triangulation is incomplete, and the
+                # owning neighbour supplies the correct version. Edges with both
+                # cells owned here exist only in this chunk; edges with one owned
+                # cell cross a sector boundary and also come from the neighbour.
+                own_a, own_b = owner[pairs[:, 0]] == i, owner[pairs[:, 1]] == i
+                return pairs[own_a & own_b], pairs[own_a ^ own_b]
+
+            # threads: decompression and the numpy work release the GIL
+            results = Parallel(n_jobs=min(self.n_jobs, len(vor_files)), prefer="threads")(
+                delayed(load_chunk)(i, f) for i, f in enumerate(vor_files))
+            del id_to_index, owner
+            core_edges = np.concatenate([r[0] for r in results], axis=0)
+            cross_edges = np.sort(np.concatenate([r[1] for r in results], axis=0), axis=1)
+            del results
+            # de-duplicate boundary-crossing edges via a 1-D key (smaller * N + larger):
+            # same result and order as np.unique(..., axis=0), ~10x faster
+            n = np.int64(self.num_particles)
+            keys = np.unique(cross_edges[:, 0].astype(np.int64) * n + cross_edges[:, 1])
+            del cross_edges
+            cross_unique = np.stack([keys // n, keys % n], axis=1)
+            del keys
+            self._vor = np.vstack([core_edges, cross_unique]).astype(np.int32)
+            del core_edges, cross_unique
             logger.info(f'   ✔   Voronoi ridges loaded in {np.round(time.time() - t0)}s.')
         return self._vor
     

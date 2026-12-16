@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .utils import build_adj, setup_logging
 from .loader import SnapData, ImageData
+from .tree_extract import process_image, select, labels_from_catalogue, sigma_map
 
 import logging
 logger = logging.getLogger(__name__)    
@@ -47,6 +48,8 @@ class BubbleExtractor:
             - component_iteration_size_factor : int, default=0 
               Minimum component size increases with iterations: size_limit = min_component_size + factor * iteration.
               Set > 0 to progressively filter out small components during peeling.
+            - enforce_terminal_bijection (bool): require bijective structure mapping at terminal stage (default: False)
+              preserves a compact core through final peeling
             - single_connect (int): Min neighbors required when all neighbors belong to the same group
             - connect (int): Min neighbors required when neighbors belong to multiple different groups
             - chunk_size (int): Batch size for parallelization (default: 10000000)
@@ -56,7 +59,7 @@ class BubbleExtractor:
             - inner_connect (int): Min inner neighbors to assign (default: 1)
             - connect (int): Min shell neighbors to assign (default: 2)
             - max_layer (int): Layers to expand for shells (default: 6)
-            - max_iter (int): Max assignment iterations (default: 3)
+            - max_iter (int): Max assignment iterations (default: 10)
             - pair_order (str): 'density' or 'density_temperature' for SnapData only (default: 'density')
             - chunk_size (int): Batch size for parallelization (default: 200000)
             - n_jobs (int): Number of parallel jobs (default: -1)
@@ -71,8 +74,16 @@ class BubbleExtractor:
         self.skip_shell = skip_shell
         self.inner_params = inner_params or {}
         self.shell_params = shell_params or {}
-        self.groups = InnerBubbleGroups(self._data, boundary_mask, **self.inner_params)
-        self._shells = None 
+        if isinstance(self._data, ImageData):
+            # ImageData goes through extract_bubble_tree()/select() instead
+            # of InnerBubbleGroups' k-core/erosion approach -- see
+            # knock_image()/_extract_image_bubbles(). SnapData is untouched.
+            self.tree_config = BubbleTreeConfig(**self.inner_params)
+            self.groups = None
+        else:
+            self.tree_config = None
+            self.groups = InnerBubbleGroups(self._data, boundary_mask, **self.inner_params)
+        self._shells = None
         self.save_results = save_results
     
     @property
@@ -99,7 +110,49 @@ class BubbleExtractor:
         suffix = f"_knocked{shell_tag}_{self._config_hash()}"
         save_pt = self._data.inner_results_path.with_stem(self._data.inner_results_path.stem + suffix)
         return save_pt
-        
+
+    def _inner_config_hash(self):
+        def _exclude_keys(d, keys):
+            return {k: v for k, v in d.items() if k not in keys}
+        exclude = {'chunk_size', 'n_jobs'}
+        config_str = json.dumps(_exclude_keys(self.inner_params, exclude), sort_keys=True)
+        return hashlib.md5(config_str.encode()).hexdigest()[:8]
+
+    def _get_inner_save_path(self):
+        suffix = f"_inner_{self._inner_config_hash()}"
+        return self._data.inner_results_path.with_stem(self._data.inner_results_path.stem + suffix)
+
+    def _get_inner_assigned(self):
+        """Segmentation result (inner_assigned), cached separately from the
+        full inner+shell result -- keyed only by inner_params, so changing
+        ONLY shell_params and re-running knock_snapshot() reuses this
+        instead of repeating the expensive k-core/erosion segmentation
+        (self.groups.extract()). The full combined-result cache in
+        save()/knock_snapshot() is unaffected by this -- an exact
+        inner+shell match still short-circuits the whole run as before;
+        this is an extra cache layer underneath it, for when only
+        shell_params changed."""
+        inner_save_pt = self._get_inner_save_path()
+        if inner_save_pt.exists() and not self.force_recompute:
+            logger.info(f"-----> segmentation already exists at:\n  {inner_save_pt.as_posix()}\n"
+                        f" loading cached inner_assigned ...")
+            with h5py.File(inner_save_pt, 'r') as f:
+                inner_assigned = f['inner_assigned'][:]
+            logger.info("   ✔   loaded cached segmentation")
+            return inner_assigned
+
+        self.groups.extract()
+        inner_assigned = self.groups.assigned
+        if self.save_results:
+            logger.info(f"-----> saving segmentation to:\n  {inner_save_pt.as_posix()}")
+            with h5py.File(inner_save_pt, 'w') as f:
+                f.create_dataset('inner_assigned', data=inner_assigned, compression='gzip', chunks=True)
+                f.attrs['description'] = "Segmentation result (group id per particle, -1 = unassigned)"
+                f.attrs['derived_from'] = self._data.inner_results_path.as_posix()
+                f.attrs['inner_params'] = json.dumps(self.inner_params)
+            logger.info("   ✔   saved")
+        return inner_assigned
+
     def knock_snapshot(self):
         self.save_pt = self._get_save_path()
         if self.save_pt.exists() and not self.force_recompute:
@@ -110,9 +163,8 @@ class BubbleExtractor:
             logger.info(f"-----> loaded bubbles [shells: {'✓' if shell_assigned else '✗'}]")
             self._data.bubble_groups = inner_shell_labelled
             return
-        
-        self.groups.extract()
-        self._data.inner_assigned = self.groups.assigned
+
+        self._data.inner_assigned = self._get_inner_assigned()
         if not self.skip_shell:
             self.shells.assign()
             if self.save_results:
@@ -137,15 +189,45 @@ class BubbleExtractor:
         logger.info(f"   ✔   saved [shells: {'✓' if shell_assigned else '✗'}]")
         
     def knock_image(self):
-        self.groups.extract()
-        self._data.inner_assigned = self.groups.assigned
+        self._extract_image_bubbles()
         if not self.skip_shell:
             self.shells.assign()
         else:
             logger.info("-----> skipping shell assignment ...")
             self._data.bubble_groups = self._data.inner_assigned
         self._data.bubble_groups = self._data.bubble_groups.reshape(self._data.data.shape)
-        
+
+    def _extract_image_bubbles(self):
+        """ImageData's inner-bubble extraction: build the full persistence
+        tree directly from the continuous probability map, select a
+        non-overlapping set of bubbles from it, then flatten to the same
+        inner_assigned convention (-1 = unassigned, else group id) that
+        BubbleShellAssignment already expects regardless of data type."""
+        logger.info('(((●))) knocking (image) (((●)))')
+        # prob_map is zero-padded outside valid pixels (aerate_image()'s
+        # convention) -- mask those to -inf just for tree extraction so
+        # background_floor/sigma_map don't see padding as if it were real,
+        # low-probability data. prob_map itself is left untouched (e.g.
+        # BubbleShellAssignment.dilated_shell_mask() reads self._data.data,
+        # not prob_map, so it's unaffected either way).
+        prob_map_masked = np.full_like(self._data.prob_map, -np.inf)
+        iy, ix = self._data.valid_pixels
+        prob_map_masked[iy, ix] = self._data.prob_map[iy, ix]
+        self._data.bubble_tree = extract_bubble_tree(prob_map_masked, self.tree_config)
+
+        min_bubble_size = self.tree_config.min_bubble_size
+        if min_bubble_size is None:
+            min_bubble_size = self.tree_config.min_tree_size
+        selected_ids = select(self._data.bubble_tree, mode=self.tree_config.mode,
+                              size_limit=min_bubble_size, area_weight=self.tree_config.area_weight)
+        self._data.bubbles = [g for g in self._data.bubble_tree if g['group_id'] in selected_ids]
+
+        bubble_groups_img = bubble_groups_image(self._data.bubbles, self._data.data.shape)
+        bubble_groups_img = fill_bubble_holes(bubble_groups_img)
+        self._data.inner = bubble_groups_img > 0   # BubbleShellAssignment.dilated_shell_mask() needs this
+        self._data.inner_assigned = bubble_groups_img.flatten() - 1   # 0 (bg) -> -1, 1..N -> 0..N-1
+        logger.info(f'   ✔   {len(self._data.bubbles)} bubbles found')
+
 @dataclass
 class BubbleMergeConfig:
     peel_iteration: int = 5
@@ -159,6 +241,58 @@ class BubbleMergeConfig:
     chunk_size: int = 1_000_000
     n_jobs: int = -1
 
+
+@dataclass
+class BubbleTreeConfig:
+    threshold: float = 0.25   
+    min_tree_size: int = 4
+    min_bubble_size: Optional[int] = None
+
+    mode: str = 'sum'
+    area_weight: bool = True
+
+
+def extract_bubble_tree(prob_map, config: BubbleTreeConfig):
+    """Full persistence-style merge tree built directly from a continuous
+    probability map -- no binarization, unlike the SnapData k-core path.
+    prob_map is expected to already have invalid pixels set to -inf (see
+    _extract_image_bubbles()). peak_prominence and background_floor are
+    auto-computed here rather than read from config:
+      - background_floor: min over the non--inf (valid) pixels.
+      - peak_prominence: sigma_map(prob_map), a robust per-image noise
+        estimate -- still under evaluation, may change."""
+    valid = ~np.isinf(prob_map)
+    background_floor = np.min(prob_map[valid])
+    peak_prominence = sigma_map(prob_map)
+    return process_image(prob_map, peal_height_threshold=peak_prominence,
+                         threshold=background_floor,
+                         merge_frac=config.threshold,
+                         size_limit=config.min_tree_size)
+
+
+def bubble_groups_image(bubbles, shape):
+    """Flatten a non-overlapping bubble selection (select()'s output,
+    converted to the actual catalogue entries) into a labeled image,
+    0 = background."""
+    return labels_from_catalogue(bubbles, shape)
+
+
+def fill_bubble_holes(labels_img):
+    """Fill holes within each final bubble's own footprint. Only claims
+    pixels that are still background (label 0) -- a real neighbouring
+    bubble sitting inside another one's hole is never overwritten, since
+    bubbles are non-overlapping by construction (select()'s guarantee)."""
+    from scipy.ndimage import binary_fill_holes
+    filled = labels_img.copy()
+    for label in np.unique(labels_img):
+        if label == 0:
+            continue
+        mask = labels_img == label
+        hole_filled = binary_fill_holes(mask)
+        filled[hole_filled & (labels_img == 0)] = label
+    return filled
+
+
 class InnerBubbleGroups:
     def __init__(self, data, boundary_mask=None, **kwargs):
         self._data = data
@@ -169,9 +303,13 @@ class InnerBubbleGroups:
             self._get_cfd = lambda: data.confidence
             self._get_lineage = self.get_component_lineage
         elif isinstance(self._data, ImageData):
+            # NOTE: BubbleExtractor no longer constructs this class for
+            # ImageData (see _extract_image_bubbles() instead) -- kept here,
+            # updated to the renamed prob_map attribute, only in case
+            # something else still instantiates InnerBubbleGroups directly.
             self._get_vor = lambda: data.neighbors_all
             self._get_size = lambda: data.num_pixels
-            self._get_cfd = lambda: data.probs
+            self._get_cfd = lambda: data.prob_map
             self._get_lineage = self.get_image_component_lineage
         else:
             raise TypeError(f"Unsupported data type: {type(data)}")
@@ -624,8 +762,8 @@ class InnerBubbleGroups:
 class BubbleShellConfig:
     inner_connect: int = 1
     connect: int = 2
-    max_layer: int = 6
-    max_iter: int = 3
+    max_layer: int = 10
+    max_iter: int = 10
     pair_order: Literal['density', 'density_temperature'] = 'density'
     chunk_size: int = 200000
     n_jobs: int = -1 
@@ -718,7 +856,7 @@ class BubbleShellAssignment:
             logger.info("-----> building shell adjacency matrix ... ")
             self._shell_mask()
             mask_outer_pairs = self.mask_outer[self.vor[:, 0]] | self.mask_outer[self.vor[:, 1]]
-            outer_vor = self.vor[mask_outer_pairs] 
+            outer_vor = self.vor[mask_outer_pairs]
             rows, cols = self._swap_pairs()
             self._shell_csr =  csr_matrix((np.ones(len(rows), dtype=bool), (rows, cols)), 
                                           shape=(self.size, self.size)) 

@@ -17,7 +17,6 @@ setup(
         "h5py>=3.11",
         "numba>=0.60",
         "joblib>=1.4",
-        "photutils>=1.11",
     ],
     python_requires='>=3.9',
 )

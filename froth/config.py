@@ -1,12 +1,14 @@
 import torch
 from dataclasses import dataclass, field
-from typing import Union, Optional, Dict, List, Any, Callable, Literal
+from typing import Union, Optional, Dict, Any, Callable
 from .registry import ModelRegistry
 import numpy as np
 
 @dataclass
 class SnapConfig:
     normalize: bool = True
+    reference_density: float = 3.65755553e-25   # density at R = 8 kpc, z = 0 kpc; scales density
+                                                # when normalize=False
     z_bin_size: float = 0.05
     R_bin_size: float = 2.0
     save_scaler: bool = False
@@ -14,17 +16,14 @@ class SnapConfig:
     n_jobs: int = 6
     keep_cache: bool = False
     force_recompute: bool = False
+    batch_size: int = 500000   # mini-batch size for NeighborLoader-based
+                               # inference (see BubbleClassifier.predict_snapshot)
     
 @dataclass
 class ImageConfig:
     align: bool = False
-    background_fill: float = 1
     detection_threshold: float = 0.5
-    detection_mode: Literal["max", "composed"] = "composed"
-    filter_sizes: List[int] = field(default_factory=lambda: [10, 20, 40])
-    opening_iteration: int = 10
     save_scaler: bool = False
-    small_hole_size: int = 1800
     batch_size: int = 500000
 
 @dataclass

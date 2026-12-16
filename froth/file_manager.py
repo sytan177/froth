@@ -42,17 +42,24 @@ class PathsConfig:
             data = yaml.safe_load(f)
         return cls(**data.get('paths', {}))
 
+TEMPERATURE_SCALER_PATH = Path(__file__).parent / "data" / "scalers" / "temperature_scaler.pkl"
+DENSITY_SCALER_PATH = Path(__file__).parent / "data" / "scalers" / "density_scaler.pkl"
+
 class FileManager:
     def __init__(self, paths: PathsConfig):
         self.paths = paths
         
     def profile_file(self, quantity: str) -> str:
-        filename = f"mass_weighted_{quantity}_profile.pkl"
+        filename = f"{quantity}_profile.pkl"
         return os.path.join(self.paths.scaler_path, filename)
 
     def scaler_file(self, quantity: str) -> str:
-        filename = f"{quantity}_scaler.pkl"
-        return os.path.join(self.paths.scaler_path, filename)
+        if quantity == 'temperature':
+            return TEMPERATURE_SCALER_PATH
+        if quantity == 'density':
+            return DENSITY_SCALER_PATH
+        #filename = f"{quantity}_scaler.pkl"
+        #return os.path.join(self.paths.scaler_path, filename)
     
     def snapshot_file(self, snap_num):
         fname = 'snap_%s.hdf5'%(snap_num)
